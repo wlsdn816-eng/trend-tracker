@@ -22,6 +22,7 @@
  *   GET  /market-sector       — 업종별 등락률 그리드
  *   GET  /stock-detail?code=  — 종목 상세 (OHLCV + 투자자별 매매동향)
  *   GET  /blog-feed           — 네이버 블로그 RSS 피드 (chcmg2022)
+ *   GET  /news-feed           — AI타임스 최신 기사 (RSS)
  *   GET  /research-feed       — 한국투자증권 리서치 리포트 목록
  */
 
@@ -1316,9 +1317,11 @@ async function loadMasterDB(env) {
     // KV에 masterDB 캐싱 (검색용 — TTL 25시간)
     try {
       if (env && env.KV) {
-        // TTL은 MASTER_TTL(24시간)과 맞춘다 — 캐시가 더 오래 살아남으면
-        // 어떤 isolate는 어제 목록, 어떤 isolate는 오늘 목록을 쓰게 되어 오프셋이 어긋난다.
-        await env.KV.put('master_db_cache', JSON.stringify(masterDB), { expirationTtl: 24 * 60 * 60 });
+        // 캐시는 '다운로드가 실패했을 때만' 쓰이므로 며칠 살려 둔다.
+        // (예전엔 24시간이라, 어제 16시에 저장한 캐시가 오늘 16시 스캔 직전에 만료돼
+        //  다운로드 서버가 잠깐 불안하면 스캔이 통째로 실패했다.)
+        // 정상일 땐 매번 새 목록으로 덮어쓰므로 오래된 목록이 쓰일 일은 거의 없다.
+        await env.KV.put('master_db_cache', JSON.stringify(masterDB), { expirationTtl: 7 * 24 * 60 * 60 });
         console.log(`[마스터DB] KV 캐시 저장 완료: ${masterDB.length}개 종목`);
       }
     } catch (e) {
@@ -1653,6 +1656,42 @@ async function getBlogFeed() {
   // 날짜 내림차순 정렬, 날짜 없으면 뒤로
   all.sort((a, b) => (b.ts || 0) - (a.ts || 0));
   return { items: all.slice(0, 20) };
+}
+
+// ────────────────────────────────────────────────────────────
+// AI타임스 RSS (https://www.aitimes.com/rss/allArticle.xml)
+// pubDate가 'YYYY-MM-DD HH:MM:SS'(한국시간, 시간대 표기 없음)라서 직접 잘라 쓴다.
+// 제목은 원문 그대로 두고(앱에서 HTML 엔티티로 그려짐), 링크는 aitimes 도메인만 허용한다.
+// ────────────────────────────────────────────────────────────
+async function getAiTimesFeed(maxItems = 20) {
+  const res = await fetch('https://www.aitimes.com/rss/allArticle.xml', {
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; trend-tracker/1.0)', 'Accept': 'application/rss+xml, application/xml, text/xml, */*' },
+    cf: { cacheTtl: 300, cacheEverything: true },
+  });
+  if (!res.ok) throw new Error('aitimes_http_' + res.status);
+  const xml = await res.text();
+  const items = [];
+  const itemRx = /<item>([\s\S]*?)<\/item>/g;
+  let m;
+  while ((m = itemRx.exec(xml)) !== null && items.length < maxItems) {
+    const get = (tag) => {
+      const r = new RegExp(`<${tag}[^>]*><!\\[CDATA\\[([\\s\\S]*?)\\]\\]><\\/${tag}>|<${tag}[^>]*>([^<]*)<\\/${tag}>`);
+      const mm = r.exec(m[1]);
+      return mm ? (mm[1] || mm[2] || '').trim() : '';
+    };
+    const title = get('title');
+    const link  = get('link');
+    if (!title || !/^https:\/\/www\.aitimes\.com\//.test(link)) continue;
+    const pub = get('pubDate');
+    const pm = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(pub);
+    const date = pm ? `${parseInt(pm[2])}/${parseInt(pm[3])}` : '';
+    const ts = pm ? Date.UTC(+pm[1], +pm[2] - 1, +pm[3], +pm[4] - 9, +pm[5]) : 0;
+    const summary = get('description').replace(/<[^>]*>/g, '').trim().slice(0, 100);
+    const author = get('author').replace(/<[^>]*>/g, '').trim().slice(0, 20);
+    items.push({ title, link, summary, date, ts, author });
+  }
+  if (!items.length) throw new Error('aitimes_empty');
+  return { items };
 }
 
 // ────────────────────────────────────────────────────────────
@@ -2538,6 +2577,18 @@ export default {
       if (url.pathname === '/blog-feed') {
         try {
           const data = await getBlogFeed();
+          return new Response(JSON.stringify(data), {
+            headers: { ...CORS, 'Cache-Control': 'max-age=300' },
+          });
+        } catch(e) {
+          return corsResponse({ items: [], error: e.message });
+        }
+      }
+
+      // GET /news-feed — AI타임스 최신 기사 (RSS)
+      if (url.pathname === '/news-feed') {
+        try {
+          const data = await getAiTimesFeed();
           return new Response(JSON.stringify(data), {
             headers: { ...CORS, 'Cache-Control': 'max-age=300' },
           });
